@@ -18,6 +18,10 @@ use wayland_client::protocol::{
 };
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -50,16 +54,24 @@ pub struct GuiSession {
     pub keyboard: Option<wl_keyboard::WlKeyboard>,
     pub cursor_shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     pub cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+    pub viewporter: Option<wp_viewporter::WpViewporter>,
+    pub viewport: Option<wp_viewport::WpViewport>,
+    pub fractional_scale_manager: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    pub fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    pub fractional_scale_120: Option<u32>,
     pub last_enter_serial: u32,
     pub xkb_state: Option<xkbcommon::xkb::State>,
 
-    pub outputs: Vec<(wl_output::WlOutput, Option<String>)>,
+    pub outputs: Vec<(wl_output::WlOutput, Option<String>, i32)>,
+    pub target_output: Option<wl_output::WlOutput>,
     pub target_output_name: Option<String>,
 
     pub surface: Option<wl_surface::WlSurface>,
     pub layer_surface: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
     pub configured: bool,
 
+    pub logical_width: u32,
+    pub logical_height: u32,
     pub width: u32,
     pub height: u32,
     pub shm_buffers: Option<[ShmBuffer; 2]>,
@@ -130,15 +142,23 @@ impl GuiSession {
             keyboard: None,
             cursor_shape_manager: None,
             cursor_shape_device: None,
+            viewporter: None,
+            viewport: None,
+            fractional_scale_manager: None,
+            fractional_scale: None,
+            fractional_scale_120: None,
             last_enter_serial: 0,
             xkb_state: None,
             outputs: Vec::new(),
+            target_output: None,
             target_output_name,
 
             surface: None,
             layer_surface: None,
             configured: false,
 
+            logical_width: w,
+            logical_height: h,
             width: w,
             height: h,
             shm_buffers: None,
@@ -155,6 +175,58 @@ impl GuiSession {
         if let Some(ref device) = self.cursor_shape_device {
             device.set_shape(self.last_enter_serial, shape);
         }
+    }
+
+    pub fn target_output_scale(&self) -> i32 {
+        if let Some(ref target) = self.target_output
+            && let Some((_, _, scale)) = self.outputs.iter().find(|(out, _, _)| out == target)
+        {
+            return (*scale).max(1);
+        }
+        1
+    }
+
+    pub fn sync_surface_geometry(&mut self) -> bool {
+        let (new_w, new_h) = compute_buffer_dimensions(
+            self.logical_width,
+            self.logical_height,
+            self.canvas.base_frame.width,
+            self.canvas.base_frame.height,
+            self.fractional_scale_120,
+            self.target_output_scale(),
+            self.viewport.is_some(),
+        );
+
+        if let Some(ref vp) = self.viewport {
+            if self.logical_width > 0 && self.logical_height > 0 {
+                vp.set_destination(self.logical_width as i32, self.logical_height as i32);
+            }
+        } else if let Some(ref surface) = self.surface {
+            surface.set_buffer_scale(self.target_output_scale());
+        }
+
+        if new_w != self.width || new_h != self.height {
+            self.width = new_w;
+            self.height = new_h;
+            self.shm_buffers = None;
+            self.render_buffer = None;
+            self.toolbar
+                .update_layout(self.canvas.selection.as_ref(), new_w as f32, new_h as f32);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn to_buffer_coords(&self, surface_x: f64, surface_y: f64) -> (f32, f32) {
+        pointer_to_buffer_coords(
+            surface_x,
+            surface_y,
+            self.logical_width,
+            self.logical_height,
+            self.width,
+            self.height,
+        )
     }
 
     pub fn update_cursor(&mut self) {
@@ -426,9 +498,21 @@ impl Dispatch<wl_registry::WlRegistry, ()> for GuiSession {
                     }
                     state.cursor_shape_manager = Some(mgr);
                 }
+                "wp_viewporter" => {
+                    state.viewporter = Some(registry.bind::<wp_viewporter::WpViewporter, _, _>(name, 1, qh, ()));
+                }
+                "wp_fractional_scale_manager_v1" => {
+                    state.fractional_scale_manager =
+                        Some(registry.bind::<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, _, _>(
+                            name,
+                            1,
+                            qh,
+                            (),
+                        ));
+                }
                 "wl_output" => {
                     let out = registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ());
-                    state.outputs.push((out, None));
+                    state.outputs.push((out, None, 1));
                 }
                 _ => {}
             }
@@ -449,12 +533,11 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for GuiSession {
             zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
                 surface.ack_configure(serial);
                 state.configured = true;
-                if width > 0 && height > 0 && (width != state.width || height != state.height) {
-                    state.width = width;
-                    state.height = height;
-                    state.shm_buffers = None;
-                    state.render_buffer = None;
+                if width > 0 && height > 0 {
+                    state.logical_width = width;
+                    state.logical_height = height;
                 }
+                state.sync_surface_geometry();
                 state.render_frame(qh);
             }
             zwlr_layer_surface_v1::Event::Closed => {
@@ -477,8 +560,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for GuiSession {
         match event {
             wl_pointer::Event::Enter { serial, surface_x, surface_y, .. } => {
                 state.last_enter_serial = serial;
-                let px = surface_x as f32;
-                let py = surface_y as f32;
+                let (px, py) = state.to_buffer_coords(surface_x, surface_y);
                 state.canvas.cursor_pos = Some((px as i32, py as i32));
                 state.toolbar.handle_mouse_move(px, py);
                 state.update_cursor();
@@ -489,8 +571,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for GuiSession {
                 state.queue_render(qh);
             }
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
-                let px = surface_x as f32;
-                let py = surface_y as f32;
+                let (px, py) = state.to_buffer_coords(surface_x, surface_y);
                 state.canvas.cursor_pos = Some((px as i32, py as i32));
 
                 if state.color_wheel.visible {
@@ -1200,11 +1281,39 @@ impl Dispatch<wl_output::WlOutput, ()> for GuiSession {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Name { name } = event {
-            for (out, out_name) in &mut state.outputs {
-                if out == output {
-                    *out_name = Some(name.clone());
+        match event {
+            wl_output::Event::Name { name } => {
+                for (out, out_name, _) in &mut state.outputs {
+                    if out == output {
+                        *out_name = Some(name.clone());
+                    }
                 }
+            }
+            wl_output::Event::Scale { factor } => {
+                for (out, _, scale) in &mut state.outputs {
+                    if out == output {
+                        *scale = factor.max(1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for GuiSession {
+    fn event(
+        state: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state.fractional_scale_120 = Some(scale);
+            if state.configured && state.sync_surface_geometry() {
+                state.queue_render(qh);
             }
         }
     }
@@ -1236,3 +1345,111 @@ wayland_client::delegate_noop!(GuiSession: ignore wl_buffer::WlBuffer);
 wayland_client::delegate_noop!(GuiSession: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 wayland_client::delegate_noop!(GuiSession: ignore wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
 wayland_client::delegate_noop!(GuiSession: ignore wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
+wayland_client::delegate_noop!(GuiSession: ignore wp_viewporter::WpViewporter);
+wayland_client::delegate_noop!(GuiSession: ignore wp_viewport::WpViewport);
+wayland_client::delegate_noop!(GuiSession: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+
+pub fn compute_buffer_dimensions(
+    logical_w: u32,
+    logical_h: u32,
+    frame_w: u32,
+    frame_h: u32,
+    fractional_scale_120: Option<u32>,
+    output_scale: i32,
+    has_viewport: bool,
+) -> (u32, u32) {
+    if logical_w == 0 || logical_h == 0 {
+        return (frame_w, frame_h);
+    }
+
+    if has_viewport {
+        if let Some(s120) = fractional_scale_120.filter(|&s| s > 0) {
+            let w = ((logical_w as u64 * s120 as u64 + 60) / 120).max(1) as u32;
+            let h = ((logical_h as u64 * s120 as u64 + 60) / 120).max(1) as u32;
+            return (w, h);
+        }
+
+        if frame_w >= logical_w && frame_h >= logical_h {
+            let rx = frame_w as f64 / logical_w as f64;
+            let ry = frame_h as f64 / logical_h as f64;
+            if (rx - ry).abs() <= 0.02 {
+                return (frame_w, frame_h);
+            }
+        }
+    }
+
+    let s = output_scale.max(1) as u32;
+    (logical_w * s, logical_h * s)
+}
+
+pub fn pointer_to_buffer_coords(
+    surface_x: f64,
+    surface_y: f64,
+    logical_w: u32,
+    logical_h: u32,
+    buffer_w: u32,
+    buffer_h: u32,
+) -> (f32, f32) {
+    if logical_w == 0 || logical_h == 0 {
+        return (surface_x as f32, surface_y as f32);
+    }
+    let sx = buffer_w as f64 / logical_w as f64;
+    let sy = buffer_h as f64 / logical_h as f64;
+    ((surface_x * sx) as f32, (surface_y * sy) as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_buffer_dimensions_fractional_scale() {
+        // Vertical 3440x1440 rotated 90 deg at 1.25x scale -> logical 1152x2752, physical 1440x3440
+        assert_eq!(
+            compute_buffer_dimensions(1152, 2752, 1440, 3440, Some(150), 2, true),
+            (1440, 3440)
+        );
+        // 1.5x scale (180/120) on 1280x720 logical -> 1920x1080
+        assert_eq!(
+            compute_buffer_dimensions(1280, 720, 1920, 1080, Some(180), 2, true),
+            (1920, 1080)
+        );
+    }
+
+    #[test]
+    fn test_compute_buffer_dimensions_inferred_before_preferred_scale() {
+        // Before PreferredScale arrives, infer from full-screen grim capture matching aspect ratio
+        assert_eq!(
+            compute_buffer_dimensions(1152, 2752, 1440, 3440, None, 2, true),
+            (1440, 3440)
+        );
+        // Window capture smaller than logical output falls back to output_scale
+        assert_eq!(
+            compute_buffer_dimensions(1152, 2752, 800, 600, None, 1, true),
+            (1152, 2752)
+        );
+    }
+
+    #[test]
+    fn test_compute_buffer_dimensions_without_viewport() {
+        assert_eq!(
+            compute_buffer_dimensions(1152, 2752, 1440, 3440, Some(150), 2, false),
+            (2304, 5504)
+        );
+        assert_eq!(
+            compute_buffer_dimensions(1920, 1080, 1920, 1080, None, 1, false),
+            (1920, 1080)
+        );
+    }
+
+    #[test]
+    fn test_pointer_to_buffer_coords() {
+        let (bx, by) = pointer_to_buffer_coords(576.0, 1376.0, 1152, 2752, 1440, 3440);
+        assert!((bx - 720.0).abs() < 0.01);
+        assert!((by - 1720.0).abs() < 0.01);
+
+        let (bx_end, by_end) = pointer_to_buffer_coords(1152.0, 2752.0, 1152, 2752, 1440, 3440);
+        assert!((bx_end - 1440.0).abs() < 0.01);
+        assert!((by_end - 3440.0).abs() < 0.01);
+    }
+}

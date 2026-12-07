@@ -62,7 +62,7 @@ pub fn run_gui(
         .target_output_name
         .as_ref()
         .and_then(|target| {
-            session.outputs.iter().find_map(|(out, name)| {
+            session.outputs.iter().find_map(|(out, name, _)| {
                 if name.as_deref() == Some(target.as_str()) {
                     Some(out.clone())
                 } else {
@@ -70,9 +70,18 @@ pub fn run_gui(
                 }
             })
         })
-        .or_else(|| session.outputs.first().map(|(out, _)| out.clone()));
+        .or_else(|| session.outputs.first().map(|(out, _, _)| out.clone()));
+
+    session.target_output = matched_output.clone();
 
     let surface = compositor.create_surface(&qh, ());
+
+    if let Some(ref vp) = session.viewporter {
+        session.viewport = Some(vp.get_viewport(&surface, &qh, ()));
+    }
+    if let Some(ref fsm) = session.fractional_scale_manager {
+        session.fractional_scale = Some(fsm.get_fractional_scale(&surface, &qh, ()));
+    }
 
     let layer_surface = layer_shell.get_layer_surface(
         &surface,
