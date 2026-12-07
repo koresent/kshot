@@ -1,6 +1,6 @@
 use crate::capture::CaptureFrame;
 use crate::config::Config;
-use crate::render::magnifier::{render_circular_magnifier, MagnifierConfig};
+use crate::render::magnifier::{magnifier_bounds, render_circular_magnifier, MagnifierConfig};
 use crate::render::selection::SelectionRect;
 use crate::render::tools::{measure_text_width, render_text, Annotation, AnnotationStack};
 use crate::ui::{ColorWheel, ToolbarManager};
@@ -18,6 +18,7 @@ pub struct ActiveTextInput {
 
 pub struct Canvas {
     pub base_frame: CaptureFrame,
+    pub dimmed_base: Option<Pixmap>,
     pub width: u32,
     pub height: u32,
     pub selection: Option<SelectionRect>,
@@ -30,11 +31,24 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    pub fn new(frame: CaptureFrame, _config: &Config) -> Self {
+    pub fn new(frame: CaptureFrame, config: &Config) -> Self {
         let w = frame.width;
         let h = frame.height;
+        let dimmed_base = if config.general.dim_opacity > 0 {
+            let mut dimmed = frame.pixmap.clone();
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(0, 0, 0, config.general.dim_opacity);
+            paint.anti_alias = false;
+            if let Some(r) = tiny_skia::Rect::from_xywh(0.0, 0.0, w as f32, h as f32) {
+                dimmed.fill_rect(r, &paint, Transform::identity(), None);
+            }
+            Some(dimmed)
+        } else {
+            None
+        };
         Self {
             base_frame: frame,
+            dimmed_base,
             width: w,
             height: h,
             selection: None,
@@ -47,8 +61,30 @@ impl Canvas {
         }
     }
 
-    /// Composite everything into target surface pixmap
-    pub fn render_to(
+    pub fn copy_pixmap_rect(src: &Pixmap, dst: &mut Pixmap, x: u32, y: u32, w: u32, h: u32) {
+        let max_w = src.width().min(dst.width());
+        let max_h = src.height().min(dst.height());
+        if x >= max_w || y >= max_h || w == 0 || h == 0 {
+            return;
+        }
+        let copy_w = w.min(max_w - x) as usize;
+        let copy_h = h.min(max_h - y) as usize;
+        let src_stride = src.width() as usize * 4;
+        let dst_stride = dst.width() as usize * 4;
+        let row_bytes = copy_w * 4;
+        let src_data = src.data();
+        let dst_data = dst.data_mut();
+        for row in 0..copy_h {
+            let sy = y as usize + row;
+            let src_start = sy * src_stride + x as usize * 4;
+            let dst_start = sy * dst_stride + x as usize * 4;
+            dst_data[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&src_data[src_start..src_start + row_bytes]);
+        }
+    }
+
+    /// Composite static scene (everything except cursor-dependent magnifier and size badge)
+    pub fn render_scene(
         &self,
         target: &mut Pixmap,
         toolbar: &ToolbarManager,
@@ -57,48 +93,56 @@ impl Canvas {
     ) {
         let target_w = target.width();
         let target_h = target.height();
-        let target_data = target.data_mut();
-        let src_data = self.base_frame.pixmap.data();
+        let dim_alpha = config.general.dim_opacity;
+        let has_annotations = !self.annotations.items().is_empty()
+            || self.in_progress_annotation.is_some()
+            || self.active_text_input.is_some();
 
-        // Copy base frozen frame
-        if target_w == self.base_frame.width && target_h == self.base_frame.height {
+        // Fast path: when there are no annotations, use pre-dimmed base and only copy
+        // the undimmed selection rectangle from base_frame (avoids per-frame full-screen blend).
+        let base_src = if !has_annotations && self.dimmed_base.is_some() {
+            self.dimmed_base.as_ref().unwrap()
+        } else {
+            &self.base_frame.pixmap
+        };
+
+        if target_w == base_src.width() && target_h == base_src.height() {
+            let target_data = target.data_mut();
+            let src_data = base_src.data();
             let total = (target_w * target_h * 4) as usize;
             if total <= target_data.len() && total <= src_data.len() {
                 target_data[..total].copy_from_slice(&src_data[..total]);
             }
         } else {
-            let copy_w = (target_w.min(self.base_frame.width)) as usize;
-            let copy_h = (target_h.min(self.base_frame.height)) as usize;
-            let dst_stride = target_w as usize * 4;
-            let src_stride = self.base_frame.width as usize * 4;
+            Self::copy_pixmap_rect(base_src, target, 0, 0, target_w, target_h);
+        }
 
-            for row in 0..copy_h {
-                let src_start = row * src_stride;
-                let src_end = src_start + copy_w * 4;
-                let dst_start = row * dst_stride;
-                let dst_end = dst_start + copy_w * 4;
-
-                if src_end <= src_data.len() && dst_end <= target_data.len() {
-                    target_data[dst_start..dst_end].copy_from_slice(&src_data[src_start..src_end]);
-                }
+        if !has_annotations && self.dimmed_base.is_some() {
+            if let Some(ref sel) = self.selection
+                && !sel.is_empty()
+            {
+                let sx = (sel.x.floor() as i32).max(0) as u32;
+                let sy = (sel.y.floor() as i32).max(0) as u32;
+                let sw = (sel.w.ceil() as u32).saturating_add(1);
+                let sh = (sel.h.ceil() as u32).saturating_add(1);
+                Self::copy_pixmap_rect(&self.base_frame.pixmap, target, sx, sy, sw, sh);
             }
-        }
+        } else {
+            for item in self.annotations.items() {
+                item.render(target, None);
+            }
 
-        for item in self.annotations.items() {
-            item.render(target, None);
-        }
+            if let Some(ref item) = self.in_progress_annotation {
+                item.render(target, None);
+            }
 
-        if let Some(ref item) = self.in_progress_annotation {
-            item.render(target, None);
-        }
+            if let Some(ref input) = self.active_text_input {
+                self.render_active_text(target, input);
+            }
 
-        if let Some(ref input) = self.active_text_input {
-            self.render_active_text(target, input);
-        }
-
-        let dim_alpha = config.general.dim_opacity;
-        if dim_alpha > 0 {
-            self.render_dimming_mask(target, dim_alpha);
+            if dim_alpha > 0 {
+                self.render_dimming_mask(target, dim_alpha);
+            }
         }
 
         if let Some(ref sel) = self.selection {
@@ -115,8 +159,48 @@ impl Canvas {
         if color_wheel.visible {
             color_wheel.render(target, toolbar.active_color());
         }
+    }
 
-        if self.show_magnifier && !color_wheel.visible {
+    pub fn cursor_overlay_bounds(&self, target_w: u32, target_h: u32, color_wheel_visible: bool) -> Option<(u32, u32, u32, u32)> {
+        let mut rect: Option<(i32, i32, i32, i32)> = None;
+
+        if self.show_magnifier && !color_wheel_visible {
+            if let Some((cx, cy)) = self.cursor_pos {
+                let (mx, my, mw, mh) = magnifier_bounds(target_w, target_h, cx, cy);
+                rect = Some((mx, my, mx + mw as i32, my + mh as i32));
+            }
+        }
+
+        if let Some((_, timestamp)) = self.size_notification {
+            if timestamp.elapsed().as_millis() < 1200 {
+                let (bx, by) = self.size_badge_pos(target_w, target_h);
+                let x0 = (bx.floor() as i32 - 4).clamp(0, target_w as i32);
+                let y0 = (by.floor() as i32 - 4).clamp(0, target_h as i32);
+                let x1 = ((bx + 84.0).ceil() as i32 + 4).clamp(0, target_w as i32);
+                let y1 = ((by + 32.0).ceil() as i32 + 4).clamp(0, target_h as i32);
+                rect = Some(match rect {
+                    Some((ax0, ay0, ax1, ay1)) => (ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)),
+                    None => (x0, y0, x1, y1),
+                });
+            }
+        }
+
+        rect.and_then(|(x0, y0, x1, y1)| {
+            if x1 > x0 && y1 > y0 {
+                Some((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Render only cursor-dependent overlays (magnifier and size notification badge)
+    pub fn render_cursor_overlays(&self, target: &mut Pixmap, color_wheel_visible: bool, config: &Config) {
+        let accent = crate::config::parse_hex_color(&config.theme.accent)
+            .map(|(r, g, b, _)| (r, g, b))
+            .unwrap_or((184, 187, 38));
+
+        if self.show_magnifier && !color_wheel_visible {
             if let Some((cx, cy)) = self.cursor_pos {
                 let mag_cfg = MagnifierConfig {
                     zoom: config.general.magnifier_zoom,
@@ -138,6 +222,19 @@ impl Canvas {
                 self.render_size_badge(target, text, accent);
             }
         }
+    }
+
+    /// Composite everything into target surface pixmap
+    #[allow(dead_code)]
+    pub fn render_to(
+        &self,
+        target: &mut Pixmap,
+        toolbar: &ToolbarManager,
+        color_wheel: &ColorWheel,
+        config: &Config,
+    ) {
+        self.render_scene(target, toolbar, color_wheel, config);
+        self.render_cursor_overlays(target, color_wheel.visible, config);
     }
 
     fn render_active_text(&self, target: &mut Pixmap, input: &ActiveTextInput) {
@@ -168,13 +265,12 @@ impl Canvas {
         }
     }
 
-    fn render_size_badge(&self, target: &mut Pixmap, text: &str, accent: (u8, u8, u8)) {
+    fn size_badge_pos(&self, target_w: u32, _target_h: u32) -> (f32, f32) {
         let w = 84.0;
-        let h = 32.0;
-        let (bx, by) = if let Some((cx, cy)) = self.cursor_pos {
+        if let Some((cx, cy)) = self.cursor_pos {
             let mut x = cx as f32 + 20.0;
             let mut y = cy as f32 - 40.0;
-            if x + w > target.width() as f32 - 10.0 {
+            if x + w > target_w as f32 - 10.0 {
                 x = cx as f32 - w - 20.0;
             }
             if y < 10.0 {
@@ -183,7 +279,13 @@ impl Canvas {
             (x, y)
         } else {
             (24.0, 24.0)
-        };
+        }
+    }
+
+    fn render_size_badge(&self, target: &mut Pixmap, text: &str, accent: (u8, u8, u8)) {
+        let w = 84.0;
+        let h = 32.0;
+        let (bx, by) = self.size_badge_pos(target.width(), target.height());
 
         if let Some(r) = tiny_skia::Rect::from_xywh(bx, by, w, h) {
             let path = PathBuilder::from_rect(r);

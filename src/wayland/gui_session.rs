@@ -8,7 +8,7 @@ use crate::render::tools::{Annotation, ArrowStyle, ToolType};
 use crate::render::Canvas;
 use crate::ui::button::ButtonId;
 use crate::ui::{ColorWheel, ToolbarManager};
-use crate::wayland::shm::{create_shm_buffer, ShmBuffer};
+use crate::wayland::shm::{copy_rgba_rect_to_argb8888, copy_rgba_to_argb8888, create_shm_buffer, ShmBuffer};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tiny_skia::Pixmap;
@@ -77,6 +77,11 @@ pub struct GuiSession {
     pub shm_buffers: Option<[ShmBuffer; 2]>,
     pub current_buf_idx: usize,
     pub render_buffer: Option<Pixmap>,
+    pub scene_cache: Option<Pixmap>,
+    pub scene_dirty: bool,
+    pub buf_needs_full_copy: [bool; 2],
+    pub prev_cursor_rects: [Option<(u32, u32, u32, u32)>; 2],
+    pub last_cursor_shape: Option<wp_cursor_shape_device_v1::Shape>,
     pub last_click: Option<(std::time::Instant, f32, f32)>,
     pub needs_render: bool,
     pub frame_callback_pending: bool,
@@ -164,6 +169,11 @@ impl GuiSession {
             shm_buffers: None,
             current_buf_idx: 0,
             render_buffer: Pixmap::new(w, h),
+            scene_cache: Pixmap::new(w, h),
+            scene_dirty: true,
+            buf_needs_full_copy: [true, true],
+            prev_cursor_rects: [None, None],
+            last_cursor_shape: None,
             last_click: None,
             needs_render: false,
             frame_callback_pending: false,
@@ -172,8 +182,12 @@ impl GuiSession {
     }
 
     pub fn set_cursor_shape(&mut self, shape: wp_cursor_shape_device_v1::Shape) {
+        if self.last_cursor_shape == Some(shape) {
+            return;
+        }
         if let Some(ref device) = self.cursor_shape_device {
             device.set_shape(self.last_enter_serial, shape);
+            self.last_cursor_shape = Some(shape);
         }
     }
 
@@ -210,6 +224,10 @@ impl GuiSession {
             self.height = new_h;
             self.shm_buffers = None;
             self.render_buffer = None;
+            self.scene_cache = None;
+            self.scene_dirty = true;
+            self.buf_needs_full_copy = [true, true];
+            self.prev_cursor_rects = [None, None];
             self.toolbar
                 .update_layout(self.canvas.selection.as_ref(), new_w as f32, new_h as f32);
             true
@@ -297,52 +315,120 @@ impl GuiSession {
                 }
             };
             self.shm_buffers = Some([b1, b2]);
+            self.buf_needs_full_copy = [true, true];
+            self.prev_cursor_rects = [None, None];
         }
 
-        let back_idx = 1 - self.current_buf_idx;
-        let buf = &mut self.shm_buffers.as_mut().unwrap()[back_idx];
+        // Clear expired size notification
+        if let Some((_, ts)) = self.canvas.size_notification
+            && ts.elapsed().as_millis() >= 1200
+        {
+            self.canvas.size_notification = None;
+        }
 
-        // Wrap shm mmap pointer into tiny_skia PixmapMut
-        let slice = unsafe { std::slice::from_raw_parts_mut(buf.mmap_ptr, buf.size) };
-        let mut target_pixmap = match tiny_skia::PixmapMut::from_bytes(slice, self.width, self.height) {
-            Some(p) => p,
-            None => return,
-        };
-
-        // Ensure render buffer exists and matches dimensions
+        // Ensure scene cache and scratch render buffer exist and match dimensions
+        if self.scene_cache.is_none()
+            || self.scene_cache.as_ref().map(|p| (p.width(), p.height())) != Some((self.width, self.height))
+        {
+            self.scene_cache = Pixmap::new(self.width, self.height);
+            self.scene_dirty = true;
+        }
         if self.render_buffer.is_none()
             || self.render_buffer.as_ref().map(|p| (p.width(), p.height())) != Some((self.width, self.height))
         {
             self.render_buffer = Pixmap::new(self.width, self.height);
         }
+
+        let scene_cache = match self.scene_cache.as_mut() {
+            Some(sc) => sc,
+            None => return,
+        };
         let render_buf = match self.render_buffer.as_mut() {
             Some(rb) => rb,
             None => return,
         };
 
-        // Render everything from canvas onto the internal RGBA render buffer
-        self.canvas.render_to(render_buf, &self.toolbar, &self.color_wheel, &self.config);
-
-        // Convert RGBA (tiny-skia) to ARGB8888 (Wayland wl_shm little-endian: [B, G, R, A])
-        let src = render_buf.data();
-        let dst = target_pixmap.data_mut();
-        let num_pixels = src.len() / 4;
-        let src_u32 = unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u32, num_pixels) };
-        let dst_u32 = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u32, num_pixels) };
-        for (s, d) in src_u32.iter().zip(dst_u32.iter_mut()) {
-            let px = *s;
-            let r = (px & 0xFF) as u32;
-            let g = ((px >> 8) & 0xFF) as u32;
-            let b = ((px >> 16) & 0xFF) as u32;
-            let a = ((px >> 24) & 0xFF) as u32;
-            *d = (a << 24) | (r << 16) | (g << 8) | b;
+        if self.scene_dirty {
+            self.canvas
+                .render_scene(scene_cache, &self.toolbar, &self.color_wheel, &self.config);
+            self.scene_dirty = false;
+            self.buf_needs_full_copy = [true, true];
         }
 
+        let back_idx = 1 - self.current_buf_idx;
+        let buf = &mut self.shm_buffers.as_mut().unwrap()[back_idx];
+        let new_cursor_rect =
+            self.canvas
+                .cursor_overlay_bounds(self.width, self.height, self.color_wheel.visible);
+
+        let full_copy = self.buf_needs_full_copy[back_idx];
+        let prev_rect = self.prev_cursor_rects[back_idx];
+
+        if full_copy {
+            let src = scene_cache.data();
+            copy_rgba_to_argb8888(src, buf.mmap_ptr, src.len() / 4);
+            if let Some((rx, ry, rw, rh)) = new_cursor_rect {
+                Canvas::copy_pixmap_rect(scene_cache, render_buf, rx, ry, rw, rh);
+                self.canvas
+                    .render_cursor_overlays(render_buf, self.color_wheel.visible, &self.config);
+                copy_rgba_rect_to_argb8888(
+                    render_buf.data(),
+                    self.width,
+                    buf.mmap_ptr,
+                    self.width,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                );
+            }
+            self.buf_needs_full_copy[back_idx] = false;
+        } else {
+            // Fast path: repair previous cursor overlay rect from scene_cache and draw only the new rect
+            if let Some((px, py, pw, ph)) = prev_rect {
+                copy_rgba_rect_to_argb8888(
+                    scene_cache.data(),
+                    self.width,
+                    buf.mmap_ptr,
+                    self.width,
+                    px,
+                    py,
+                    pw,
+                    ph,
+                );
+            }
+            if let Some((rx, ry, rw, rh)) = new_cursor_rect {
+                Canvas::copy_pixmap_rect(scene_cache, render_buf, rx, ry, rw, rh);
+                self.canvas
+                    .render_cursor_overlays(render_buf, self.color_wheel.visible, &self.config);
+                copy_rgba_rect_to_argb8888(
+                    render_buf.data(),
+                    self.width,
+                    buf.mmap_ptr,
+                    self.width,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                );
+            }
+        }
+
+        self.prev_cursor_rects[back_idx] = new_cursor_rect;
         self.current_buf_idx = back_idx;
 
         if let Some(ref surface) = self.surface {
             surface.attach(Some(&buf.buffer), 0, 0);
-            surface.damage_buffer(0, 0, self.width as i32, self.height as i32);
+            if full_copy {
+                surface.damage_buffer(0, 0, self.width as i32, self.height as i32);
+            } else {
+                if let Some((px, py, pw, ph)) = prev_rect {
+                    surface.damage_buffer(px as i32, py as i32, pw as i32, ph as i32);
+                }
+                if let Some((rx, ry, rw, rh)) = new_cursor_rect {
+                    surface.damage_buffer(rx as i32, ry as i32, rw as i32, rh as i32);
+                }
+            }
 
             let frame_cb = surface.frame(qh, ());
             let _ = frame_cb;
@@ -562,7 +648,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for GuiSession {
                 state.last_enter_serial = serial;
                 let (px, py) = state.to_buffer_coords(surface_x, surface_y);
                 state.canvas.cursor_pos = Some((px as i32, py as i32));
+                let prev_hover = state.toolbar.hovered_button;
                 state.toolbar.handle_mouse_move(px, py);
+                if state.toolbar.hovered_button != prev_hover {
+                    state.scene_dirty = true;
+                }
                 state.update_cursor();
                 state.queue_render(qh);
             }
@@ -576,6 +666,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for GuiSession {
 
                 if state.color_wheel.visible {
                     state.color_wheel.handle_mouse_move(px, py);
+                    state.scene_dirty = true;
                     state.update_cursor();
                     state.queue_render(qh);
                     return;
@@ -584,6 +675,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for GuiSession {
                 // Handle drag interactions
                 match state.drag_mode {
                     DragMode::CreatingSelection { start_x, start_y } => {
+                        state.scene_dirty = true;
                         state.canvas.selection = Some(SelectionRect::from_points(start_x, start_y, px, py));
                         state.toolbar.update_layout(
                             state.canvas.selection.as_ref(),
@@ -592,6 +684,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for GuiSession {
                         );
                     }
                     DragMode::ResizingSelection { handle } => {
+                        state.scene_dirty = true;
                         if let Some(ref sel) = state.canvas.selection {
                             state.canvas.selection = Some(sel.resize_handle(handle, px, py));
                             state.toolbar.update_layout(
@@ -602,6 +695,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for GuiSession {
                         }
                     }
                     DragMode::MovingSelection { start_x, start_y, orig_x, orig_y } => {
+                        state.scene_dirty = true;
                         if let Some(ref mut sel) = state.canvas.selection {
                             let dx = px - start_x;
                             let dy = py - start_y;
@@ -615,6 +709,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for GuiSession {
                         }
                     }
                     DragMode::DrawingTool { start_x, start_y } => {
+                        state.scene_dirty = true;
                         let color = state.toolbar.active_color();
                         let thick = state.toolbar.thickness;
 
@@ -746,7 +841,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for GuiSession {
                         }
                     }
                     DragMode::None => {
+                        let prev_hover = state.toolbar.hovered_button;
                         state.toolbar.handle_mouse_move(px, py);
+                        if state.toolbar.hovered_button != prev_hover {
+                            state.scene_dirty = true;
+                        }
                     }
                 }
 
@@ -761,6 +860,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for GuiSession {
             }
 
             wl_pointer::Event::Button { button, state: btn_state, .. } => {
+                state.scene_dirty = true;
                 let pressed = btn_state == WEnum::Value(wl_pointer::ButtonState::Pressed);
                 let (cx, cy) = state.canvas.cursor_pos.unwrap_or((0, 0));
                 let px = cx as f32;
@@ -970,6 +1070,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for GuiSession {
                     format!("{} px", state.toolbar.thickness as u32),
                     std::time::Instant::now(),
                 ));
+                state.scene_dirty = true;
                 state.queue_render(qh);
             }
 
@@ -1238,6 +1339,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for GuiSession {
                     _ => {}
                 }
 
+                state.scene_dirty = true;
                 state.update_cursor();
                 state.queue_render(qh);
             }

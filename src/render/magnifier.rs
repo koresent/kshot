@@ -15,6 +15,38 @@ impl Default for MagnifierConfig {
     }
 }
 
+/// Compute the bounding rectangle (x, y, w, h) in canvas pixels for the circular magnifier.
+pub fn magnifier_bounds(canvas_w: u32, canvas_h: u32, cursor_x: i32, cursor_y: i32) -> (i32, i32, u32, u32) {
+    const MAG_PIXELS: i32 = 8;
+    const MAG_ZOOM: i32 = 10;
+    const GRID_SIZE: i32 = 2 * MAG_PIXELS + 1; // 17
+    const RADIUS: f32 = (GRID_SIZE * MAG_ZOOM) as f32 / 2.0; // 85.0
+    const MAG_OFFSET: f32 = 16.0;
+    const PAD: i32 = 6;
+
+    let cw = canvas_w as f32;
+    let ch = canvas_h as f32;
+
+    let mut draw_pos_x = cursor_x as f32 + MAG_OFFSET + RADIUS;
+    if draw_pos_x > cw - RADIUS - 4.0 {
+        draw_pos_x = cursor_x as f32 - MAG_OFFSET - RADIUS;
+    }
+    let mut draw_pos_y = cursor_y as f32 + MAG_OFFSET + RADIUS;
+    if draw_pos_y > ch - RADIUS - 4.0 {
+        draw_pos_y = cursor_y as f32 - MAG_OFFSET - RADIUS;
+    }
+
+    draw_pos_x = draw_pos_x.clamp(RADIUS, (cw - RADIUS).max(RADIUS));
+    draw_pos_y = draw_pos_y.clamp(RADIUS, (ch - RADIUS).max(RADIUS));
+
+    let x0 = ((draw_pos_x - RADIUS).floor() as i32 - PAD).clamp(0, canvas_w as i32);
+    let y0 = ((draw_pos_y - RADIUS).floor() as i32 - PAD).clamp(0, canvas_h as i32);
+    let x1 = ((draw_pos_x + RADIUS).ceil() as i32 + PAD).clamp(0, canvas_w as i32);
+    let y1 = ((draw_pos_y + RADIUS).ceil() as i32 + PAD).clamp(0, canvas_h as i32);
+
+    (x0, y0, (x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32)
+}
+
 /// Render 1:1 Flameshot-identical circular magnifier loupe (MagnifierWidget::drawMagnifierCircle)
 /// Flameshot SSOT:
 /// - m_magPixels = 8, magZoom = 10, m_pixels = 17
