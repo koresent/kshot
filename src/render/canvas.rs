@@ -93,18 +93,10 @@ impl Canvas {
     ) {
         let target_w = target.width();
         let target_h = target.height();
-        let dim_alpha = config.general.dim_opacity;
-        let has_annotations = !self.annotations.items().is_empty()
-            || self.in_progress_annotation.is_some()
-            || self.active_text_input.is_some();
-
-        // Fast path: when there are no annotations, use pre-dimmed base and only copy
-        // the undimmed selection rectangle from base_frame (avoids per-frame full-screen blend).
-        let base_src = if !has_annotations && self.dimmed_base.is_some() {
-            self.dimmed_base.as_ref().unwrap()
-        } else {
-            &self.base_frame.pixmap
-        };
+        // Start from the pre-dimmed frame with the selection restored, then draw annotations on
+        // top. Dimming after the annotations would blend the whole layout on every mouse move;
+        // strokes outside the selection are cropped from the export anyway.
+        let base_src = self.dimmed_base.as_ref().unwrap_or(&self.base_frame.pixmap);
 
         if target_w == base_src.width() && target_h == base_src.height() {
             let target_data = target.data_mut();
@@ -117,32 +109,27 @@ impl Canvas {
             Self::copy_pixmap_rect(base_src, target, 0, 0, target_w, target_h);
         }
 
-        if !has_annotations && self.dimmed_base.is_some() {
-            if let Some(ref sel) = self.selection
-                && !sel.is_empty()
-            {
-                let sx = (sel.x.floor() as i32).max(0) as u32;
-                let sy = (sel.y.floor() as i32).max(0) as u32;
-                let sw = (sel.w.ceil() as u32).saturating_add(1);
-                let sh = (sel.h.ceil() as u32).saturating_add(1);
-                Self::copy_pixmap_rect(&self.base_frame.pixmap, target, sx, sy, sw, sh);
-            }
-        } else {
-            for item in self.annotations.items() {
-                item.render(target, None);
-            }
+        if self.dimmed_base.is_some()
+            && let Some(sel) = &self.selection
+            && !sel.is_empty()
+        {
+            let sx = (sel.x.floor() as i32).max(0) as u32;
+            let sy = (sel.y.floor() as i32).max(0) as u32;
+            let sw = (sel.w.ceil() as u32).saturating_add(1);
+            let sh = (sel.h.ceil() as u32).saturating_add(1);
+            Self::copy_pixmap_rect(&self.base_frame.pixmap, target, sx, sy, sw, sh);
+        }
 
-            if let Some(ref item) = self.in_progress_annotation {
-                item.render(target, None);
-            }
+        for item in self.annotations.items() {
+            item.render(target, None);
+        }
 
-            if let Some(ref input) = self.active_text_input {
-                self.render_active_text(target, input);
-            }
+        if let Some(item) = &self.in_progress_annotation {
+            item.render(target, None);
+        }
 
-            if dim_alpha > 0 {
-                self.render_dimming_mask(target, dim_alpha);
-            }
+        if let Some(input) = &self.active_text_input {
+            self.render_active_text(target, input);
         }
 
         if let Some(ref sel) = self.selection {
@@ -307,53 +294,6 @@ impl Canvas {
                 (235, 219, 178, 255),
                 None,
             );
-        }
-    }
-
-    fn render_dimming_mask(&self, target: &mut Pixmap, dim_alpha: u8) {
-        let dim_color = (0u8, 0u8, 0u8, dim_alpha); // Flameshot exact pure black overlay rgba(0, 0, 0, opacity)
-        let mut paint = Paint::default();
-        paint.set_color_rgba8(dim_color.0, dim_color.1, dim_color.2, dim_color.3);
-        paint.anti_alias = false;
-
-        let w = self.width as f32;
-        let h = self.height as f32;
-
-        match self.selection.as_ref() {
-            Some(sel) if !sel.is_empty() => {
-                // Top region
-                if sel.y > 0.0 {
-                    if let Some(r) = tiny_skia::Rect::from_xywh(0.0, 0.0, w, sel.y) {
-                        target.fill_rect(r, &paint, Transform::identity(), None);
-                    }
-                }
-                // Bottom region
-                let bottom_y = sel.y + sel.h;
-                if bottom_y < h {
-                    if let Some(r) = tiny_skia::Rect::from_xywh(0.0, bottom_y, w, h - bottom_y) {
-                        target.fill_rect(r, &paint, Transform::identity(), None);
-                    }
-                }
-                // Left region
-                if sel.x > 0.0 {
-                    if let Some(r) = tiny_skia::Rect::from_xywh(0.0, sel.y, sel.x, sel.h) {
-                        target.fill_rect(r, &paint, Transform::identity(), None);
-                    }
-                }
-                // Right region
-                let right_x = sel.x + sel.w;
-                if right_x < w {
-                    if let Some(r) = tiny_skia::Rect::from_xywh(right_x, sel.y, w - right_x, sel.h) {
-                        target.fill_rect(r, &paint, Transform::identity(), None);
-                    }
-                }
-            }
-            _ => {
-                // Dim entire screen when no selection
-                if let Some(r) = tiny_skia::Rect::from_xywh(0.0, 0.0, w, h) {
-                    target.fill_rect(r, &paint, Transform::identity(), None);
-                }
-            }
         }
     }
 
