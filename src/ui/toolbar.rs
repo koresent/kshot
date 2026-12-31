@@ -126,6 +126,18 @@ impl ToolbarManager {
         }
     }
 
+    /// Move everything laid out by `update_layout`.
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        for btn in self.all_buttons_mut() {
+            btn.center_x += dx;
+            btn.center_y += dy;
+        }
+        if let Some((x, y)) = &mut self.size_badge_pos {
+            *x += dx;
+            *y += dy;
+        }
+    }
+
     pub fn update_layout(
         &mut self,
         selection: Option<&SelectionRect>,

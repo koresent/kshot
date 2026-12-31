@@ -8,7 +8,7 @@ use crate::render::tools::{Annotation, ArrowStyle, ToolType};
 use crate::render::Canvas;
 use crate::ui::button::ButtonId;
 use crate::ui::{ColorWheel, ToolbarManager};
-use crate::wayland::shm::{copy_rgba_rect_to_argb8888, copy_rgba_to_argb8888, create_shm_buffer, ShmBuffer};
+use crate::wayland::shm::{copy_rgba_rect_to_argb8888, create_shm_buffer, ShmBuffer};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tiny_skia::Pixmap;
@@ -18,6 +18,7 @@ use wayland_client::protocol::{
 };
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1};
+use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
 };
@@ -31,6 +32,43 @@ pub enum DragMode {
     ResizingSelection { handle: Handle },
     MovingSelection { start_x: f32, start_y: f32, orig_x: f32, orig_y: f32 },
     DrawingTool { start_x: f32, start_y: f32 },
+}
+
+/// A rectangle in canvas (captured image) pixels.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SrcRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl SrcRect {
+    fn intersect(self, other: SrcRect) -> Option<SrcRect> {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let right = self.x.saturating_add(self.w).min(other.x + other.w);
+        let bottom = self.y.saturating_add(self.h).min(other.y + other.h);
+        (right > x && bottom > y).then(|| SrcRect { x, y, w: right - x, h: bottom - y })
+    }
+}
+
+/// One layer surface covering one output and showing the `src` part of the canvas.
+pub struct View {
+    pub surface: wl_surface::WlSurface,
+    pub viewport: Option<wp_viewport::WpViewport>,
+    pub fractional_scale_120: Option<u32>,
+    pub output_scale: i32,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub src: SrcRect,
+    pub configured: bool,
+    pub shm_buffers: Option<[ShmBuffer; 2]>,
+    pub current_buf_idx: usize,
+    pub buf_needs_full_copy: [bool; 2],
+    pub prev_cursor_rects: [Option<SrcRect>; 2],
+    pub needs_render: bool,
+    pub frame_callback_pending: bool,
 }
 
 pub struct GuiSession {
@@ -55,36 +93,30 @@ pub struct GuiSession {
     pub cursor_shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     pub cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     pub viewporter: Option<wp_viewporter::WpViewporter>,
-    pub viewport: Option<wp_viewport::WpViewport>,
     pub fractional_scale_manager: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
-    pub fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
-    pub fractional_scale_120: Option<u32>,
+    pub xdg_output_manager: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
     pub last_enter_serial: u32,
     pub xkb_state: Option<xkbcommon::xkb::State>,
 
     pub outputs: Vec<(wl_output::WlOutput, Option<String>, i32)>,
-    pub target_output: Option<wl_output::WlOutput>,
+    /// Logical `(x, y, width, height)` of each entry in `outputs`.
+    pub output_rects: Vec<(i32, i32, i32, i32)>,
     pub target_output_name: Option<String>,
 
-    pub surface: Option<wl_surface::WlSurface>,
-    pub layer_surface: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
-    pub configured: bool,
+    pub views: Vec<View>,
+    /// Index of the view the pointer last entered.
+    pub pointer_view: usize,
+    /// The frame spans several outputs: each view shows a fixed slice of it.
+    pub composite: bool,
 
-    pub logical_width: u32,
-    pub logical_height: u32,
+    /// Canvas size in pixels.
     pub width: u32,
     pub height: u32,
-    pub shm_buffers: Option<[ShmBuffer; 2]>,
-    pub current_buf_idx: usize,
     pub render_buffer: Option<Pixmap>,
     pub scene_cache: Option<Pixmap>,
     pub scene_dirty: bool,
-    pub buf_needs_full_copy: [bool; 2],
-    pub prev_cursor_rects: [Option<(u32, u32, u32, u32)>; 2],
     pub last_cursor_shape: Option<wp_cursor_shape_device_v1::Shape>,
     pub last_click: Option<(std::time::Instant, f32, f32)>,
-    pub needs_render: bool,
-    pub frame_callback_pending: bool,
     pub running: Arc<AtomicBool>,
 }
 
@@ -148,35 +180,25 @@ impl GuiSession {
             cursor_shape_manager: None,
             cursor_shape_device: None,
             viewporter: None,
-            viewport: None,
             fractional_scale_manager: None,
-            fractional_scale: None,
-            fractional_scale_120: None,
+            xdg_output_manager: None,
             last_enter_serial: 0,
             xkb_state: None,
             outputs: Vec::new(),
-            target_output: None,
+            output_rects: Vec::new(),
             target_output_name,
 
-            surface: None,
-            layer_surface: None,
-            configured: false,
+            views: Vec::new(),
+            pointer_view: 0,
+            composite: false,
 
-            logical_width: w,
-            logical_height: h,
             width: w,
             height: h,
-            shm_buffers: None,
-            current_buf_idx: 0,
             render_buffer: Pixmap::new(w, h),
             scene_cache: Pixmap::new(w, h),
             scene_dirty: true,
-            buf_needs_full_copy: [true, true],
-            prev_cursor_rects: [None, None],
             last_cursor_shape: None,
             last_click: None,
-            needs_render: false,
-            frame_callback_pending: false,
             running,
         }
     }
@@ -191,60 +213,67 @@ impl GuiSession {
         }
     }
 
-    pub fn target_output_scale(&self) -> i32 {
-        if let Some(ref target) = self.target_output
-            && let Some((_, _, scale)) = self.outputs.iter().find(|(out, _, _)| out == target)
-        {
-            return (*scale).max(1);
-        }
-        1
+    pub fn layout_toolbar(&mut self) {
+        let outputs: Vec<SrcRect> = if self.composite {
+            self.views.iter().map(|v| v.src).collect()
+        } else {
+            vec![SrcRect { x: 0, y: 0, w: self.width, h: self.height }]
+        };
+        place_toolbar(&mut self.toolbar, self.canvas.selection.as_ref(), &outputs);
     }
 
-    pub fn sync_surface_geometry(&mut self) -> bool {
-        let (new_w, new_h) = compute_buffer_dimensions(
-            self.logical_width,
-            self.logical_height,
-            self.canvas.base_frame.width,
-            self.canvas.base_frame.height,
-            self.fractional_scale_120,
-            self.target_output_scale(),
-            self.viewport.is_some(),
-        );
-
-        if let Some(ref vp) = self.viewport {
-            if self.logical_width > 0 && self.logical_height > 0 {
-                vp.set_destination(self.logical_width as i32, self.logical_height as i32);
+    pub fn sync_surface_geometry(&mut self, i: usize) -> bool {
+        let view = &mut self.views[i];
+        if let Some(vp) = &view.viewport {
+            if view.logical_width > 0 && view.logical_height > 0 {
+                vp.set_destination(view.logical_width as i32, view.logical_height as i32);
             }
-        } else if let Some(ref surface) = self.surface {
-            surface.set_buffer_scale(self.target_output_scale());
+        } else {
+            view.surface.set_buffer_scale(view.output_scale);
+        }
+        if self.composite {
+            return false;
         }
 
-        if new_w != self.width || new_h != self.height {
+        let (new_w, new_h) = compute_buffer_dimensions(
+            view.logical_width,
+            view.logical_height,
+            self.canvas.base_frame.width,
+            self.canvas.base_frame.height,
+            view.fractional_scale_120,
+            view.output_scale,
+            view.viewport.is_some(),
+        );
+
+        let resized = new_w != self.width || new_h != self.height;
+        view.src = SrcRect { x: 0, y: 0, w: new_w, h: new_h };
+        if resized {
+            view.shm_buffers = None;
             self.width = new_w;
             self.height = new_h;
-            self.shm_buffers = None;
             self.render_buffer = None;
             self.scene_cache = None;
             self.scene_dirty = true;
-            self.buf_needs_full_copy = [true, true];
-            self.prev_cursor_rects = [None, None];
-            self.toolbar
-                .update_layout(self.canvas.selection.as_ref(), new_w as f32, new_h as f32);
-            true
-        } else {
-            false
+            self.layout_toolbar();
         }
+        resized
     }
 
+    /// Surface-local pointer position to canvas pixels. Also valid outside the surface,
+    /// which is what a drag across outputs delivers.
     pub fn to_buffer_coords(&self, surface_x: f64, surface_y: f64) -> (f32, f32) {
-        pointer_to_buffer_coords(
+        let Some(view) = self.views.get(self.pointer_view) else {
+            return (surface_x as f32, surface_y as f32);
+        };
+        let (x, y) = pointer_to_buffer_coords(
             surface_x,
             surface_y,
-            self.logical_width,
-            self.logical_height,
-            self.width,
-            self.height,
-        )
+            view.logical_width,
+            view.logical_height,
+            view.src.w,
+            view.src.h,
+        );
+        (x + view.src.x as f32, y + view.src.y as f32)
     }
 
     pub fn update_cursor(&mut self) {
@@ -280,43 +309,19 @@ impl GuiSession {
     }
 
     pub fn queue_render(&mut self, qh: &QueueHandle<Self>) {
-        self.needs_render = true;
-        if !self.frame_callback_pending {
-            self.render_frame(qh);
+        for view in &mut self.views {
+            view.needs_render = true;
+        }
+        for i in 0..self.views.len() {
+            if !self.views[i].frame_callback_pending {
+                self.render_frame(i, qh);
+            }
         }
     }
 
-    pub fn render_frame(&mut self, qh: &QueueHandle<Self>) {
-        if !self.configured || self.width == 0 || self.height == 0 {
+    pub fn render_frame(&mut self, i: usize, qh: &QueueHandle<Self>) {
+        if !self.views[i].configured || self.width == 0 || self.height == 0 {
             return;
-        }
-
-        self.needs_render = false;
-        self.frame_callback_pending = true;
-
-        let shm = match self.shm.as_ref() {
-            Some(s) => s,
-            None => return,
-        };
-
-        if self.shm_buffers.is_none() {
-            let b1 = match create_shm_buffer(shm, qh, self.width, self.height) {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!("Failed to create shm buffer 1: {e}");
-                    return;
-                }
-            };
-            let b2 = match create_shm_buffer(shm, qh, self.width, self.height) {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!("Failed to create shm buffer 2: {e}");
-                    return;
-                }
-            };
-            self.shm_buffers = Some([b1, b2]);
-            self.buf_needs_full_copy = [true, true];
-            self.prev_cursor_rects = [None, None];
         }
 
         // Clear expired size notification
@@ -352,89 +357,92 @@ impl GuiSession {
             self.canvas
                 .render_scene(scene_cache, &self.toolbar, &self.color_wheel, &self.config);
             self.scene_dirty = false;
-            self.buf_needs_full_copy = [true, true];
+            for view in &mut self.views {
+                view.buf_needs_full_copy = [true, true];
+            }
         }
 
-        let back_idx = 1 - self.current_buf_idx;
-        let buf = &mut self.shm_buffers.as_mut().unwrap()[back_idx];
-        let new_cursor_rect =
-            self.canvas
-                .cursor_overlay_bounds(self.width, self.height, self.color_wheel.visible);
+        let shm = match self.shm.as_ref() {
+            Some(s) => s,
+            None => return,
+        };
+        let view = &mut self.views[i];
+        let src = view.src;
+        view.needs_render = false;
+        view.frame_callback_pending = true;
 
-        let full_copy = self.buf_needs_full_copy[back_idx];
-        let prev_rect = self.prev_cursor_rects[back_idx];
+        if view.shm_buffers.is_none() {
+            let b1 = match create_shm_buffer(shm, qh, src.w, src.h) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("Failed to create shm buffer 1: {e}");
+                    return;
+                }
+            };
+            let b2 = match create_shm_buffer(shm, qh, src.w, src.h) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("Failed to create shm buffer 2: {e}");
+                    return;
+                }
+            };
+            view.shm_buffers = Some([b1, b2]);
+            view.buf_needs_full_copy = [true, true];
+            view.prev_cursor_rects = [None, None];
+        }
 
+        let back_idx = 1 - view.current_buf_idx;
+        let buf = &view.shm_buffers.as_ref().unwrap()[back_idx];
+        let new_cursor_rect = self
+            .canvas
+            .cursor_overlay_bounds(self.width, self.height, self.color_wheel.visible)
+            .and_then(|(x, y, w, h)| SrcRect { x, y, w, h }.intersect(src));
+
+        let full_copy = view.buf_needs_full_copy[back_idx];
+        let prev_rect = view.prev_cursor_rects[back_idx];
+
+        // Copies a canvas rectangle (inside `src`) into this view's buffer.
+        let canvas_width = self.width;
+        let blit = |pixels: &[u8], r: SrcRect| {
+            copy_rgba_rect_to_argb8888(
+                pixels,
+                canvas_width,
+                (r.x, r.y),
+                buf.mmap_ptr,
+                src.w,
+                (r.x - src.x, r.y - src.y),
+                (r.w, r.h),
+            );
+        };
+
+        // Fast path repairs only the previous cursor overlay rect from scene_cache
         if full_copy {
-            let src = scene_cache.data();
-            copy_rgba_to_argb8888(src, buf.mmap_ptr, src.len() / 4);
-            if let Some((rx, ry, rw, rh)) = new_cursor_rect {
-                Canvas::copy_pixmap_rect(scene_cache, render_buf, rx, ry, rw, rh);
-                self.canvas
-                    .render_cursor_overlays(render_buf, self.color_wheel.visible, &self.config);
-                copy_rgba_rect_to_argb8888(
-                    render_buf.data(),
-                    self.width,
-                    buf.mmap_ptr,
-                    self.width,
-                    rx,
-                    ry,
-                    rw,
-                    rh,
-                );
-            }
-            self.buf_needs_full_copy[back_idx] = false;
+            blit(scene_cache.data(), src);
+        } else if let Some(prev) = prev_rect {
+            blit(scene_cache.data(), prev);
+        }
+        if let Some(r) = new_cursor_rect {
+            Canvas::copy_pixmap_rect(scene_cache, render_buf, r.x, r.y, r.w, r.h);
+            self.canvas
+                .render_cursor_overlays(render_buf, self.color_wheel.visible, &self.config);
+            blit(render_buf.data(), r);
+        }
+
+        view.surface.attach(Some(&buf.buffer), 0, 0);
+        if full_copy {
+            view.surface.damage_buffer(0, 0, src.w as i32, src.h as i32);
         } else {
-            // Fast path: repair previous cursor overlay rect from scene_cache and draw only the new rect
-            if let Some((px, py, pw, ph)) = prev_rect {
-                copy_rgba_rect_to_argb8888(
-                    scene_cache.data(),
-                    self.width,
-                    buf.mmap_ptr,
-                    self.width,
-                    px,
-                    py,
-                    pw,
-                    ph,
-                );
-            }
-            if let Some((rx, ry, rw, rh)) = new_cursor_rect {
-                Canvas::copy_pixmap_rect(scene_cache, render_buf, rx, ry, rw, rh);
-                self.canvas
-                    .render_cursor_overlays(render_buf, self.color_wheel.visible, &self.config);
-                copy_rgba_rect_to_argb8888(
-                    render_buf.data(),
-                    self.width,
-                    buf.mmap_ptr,
-                    self.width,
-                    rx,
-                    ry,
-                    rw,
-                    rh,
-                );
+            for r in [prev_rect, new_cursor_rect].into_iter().flatten() {
+                view.surface
+                    .damage_buffer((r.x - src.x) as i32, (r.y - src.y) as i32, r.w as i32, r.h as i32);
             }
         }
+        let _ = view.surface.frame(qh, i);
+        view.surface.commit();
 
-        self.prev_cursor_rects[back_idx] = new_cursor_rect;
-        self.current_buf_idx = back_idx;
-
-        if let Some(ref surface) = self.surface {
-            surface.attach(Some(&buf.buffer), 0, 0);
-            if full_copy {
-                surface.damage_buffer(0, 0, self.width as i32, self.height as i32);
-            } else {
-                if let Some((px, py, pw, ph)) = prev_rect {
-                    surface.damage_buffer(px as i32, py as i32, pw as i32, ph as i32);
-                }
-                if let Some((rx, ry, rw, rh)) = new_cursor_rect {
-                    surface.damage_buffer(rx as i32, ry as i32, rw as i32, rh as i32);
-                }
-            }
-
-            let frame_cb = surface.frame(qh, ());
-            let _ = frame_cb;
-
-            surface.commit();
-        }
+        view.buf_needs_full_copy[back_idx] = false;
+        view.prev_cursor_rects[back_idx] = new_cursor_rect;
+        view.current_buf_idx = back_idx;
     }
 
     pub fn commit_active_text(&mut self) {
@@ -596,9 +604,19 @@ impl Dispatch<wl_registry::WlRegistry, ()> for GuiSession {
                             (),
                         ));
                 }
+                "zxdg_output_manager_v1" => {
+                    state.xdg_output_manager =
+                        Some(registry.bind::<zxdg_output_manager_v1::ZxdgOutputManagerV1, _, _>(
+                            name,
+                            version.min(3),
+                            qh,
+                            (),
+                        ));
+                }
                 "wl_output" => {
                     let out = registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ());
                     state.outputs.push((out, None, 1));
+                    state.output_rects.push((0, 0, 0, 0));
                 }
                 _ => {}
             }
@@ -606,25 +624,26 @@ impl Dispatch<wl_registry::WlRegistry, ()> for GuiSession {
     }
 }
 
-impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for GuiSession {
+impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, usize> for GuiSession {
     fn event(
         state: &mut Self,
         surface: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
         event: zwlr_layer_surface_v1::Event,
-        _: &(),
+        &i: &usize,
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         match event {
             zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
                 surface.ack_configure(serial);
-                state.configured = true;
+                let view = &mut state.views[i];
+                view.configured = true;
                 if width > 0 && height > 0 {
-                    state.logical_width = width;
-                    state.logical_height = height;
+                    view.logical_width = width;
+                    view.logical_height = height;
                 }
-                state.sync_surface_geometry();
-                state.render_frame(qh);
+                state.sync_surface_geometry(i);
+                state.render_frame(i, qh);
             }
             zwlr_layer_surface_v1::Event::Closed => {
                 state.running.store(false, Ordering::SeqCst);
@@ -644,8 +663,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for GuiSession {
         qh: &QueueHandle<Self>,
     ) {
         match event {
-            wl_pointer::Event::Enter { serial, surface_x, surface_y, .. } => {
+            wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } => {
                 state.last_enter_serial = serial;
+                state.pointer_view = state.views.iter().position(|v| v.surface == surface).unwrap_or(0);
+                // A new surface has no cursor shape until we set one again.
+                state.last_cursor_shape = None;
                 let (px, py) = state.to_buffer_coords(surface_x, surface_y);
                 state.canvas.cursor_pos = Some((px as i32, py as i32));
                 let prev_hover = state.toolbar.hovered_button;
@@ -677,21 +699,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for GuiSession {
                     DragMode::CreatingSelection { start_x, start_y } => {
                         state.scene_dirty = true;
                         state.canvas.selection = Some(SelectionRect::from_points(start_x, start_y, px, py));
-                        state.toolbar.update_layout(
-                            state.canvas.selection.as_ref(),
-                            state.width as f32,
-                            state.height as f32,
-                        );
+                        state.layout_toolbar();
                     }
                     DragMode::ResizingSelection { handle } => {
                         state.scene_dirty = true;
                         if let Some(ref sel) = state.canvas.selection {
                             state.canvas.selection = Some(sel.resize_handle(handle, px, py));
-                            state.toolbar.update_layout(
-                                state.canvas.selection.as_ref(),
-                                state.width as f32,
-                                state.height as f32,
-                            );
+                            state.layout_toolbar();
                         }
                     }
                     DragMode::MovingSelection { start_x, start_y, orig_x, orig_y } => {
@@ -701,11 +715,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for GuiSession {
                             let dy = py - start_y;
                             sel.x = (orig_x + dx).clamp(0.0, (state.width as f32 - sel.w).max(0.0));
                             sel.y = (orig_y + dy).clamp(0.0, (state.height as f32 - sel.h).max(0.0));
-                            state.toolbar.update_layout(
-                                state.canvas.selection.as_ref(),
-                                state.width as f32,
-                                state.height as f32,
-                            );
+                            state.layout_toolbar();
                         }
                     }
                     DragMode::DrawingTool { start_x, start_y } => {
@@ -965,11 +975,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for GuiSession {
                                 state.width as f32,
                                 state.height as f32,
                             ));
-                            state.toolbar.update_layout(
-                                state.canvas.selection.as_ref(),
-                                state.width as f32,
-                                state.height as f32,
-                            );
+                            state.layout_toolbar();
                             state.last_click = None;
                             state.update_cursor();
                             state.queue_render(qh);
@@ -1267,11 +1273,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for GuiSession {
                         state.width as f32,
                         state.height as f32,
                     ));
-                    state.toolbar.update_layout(
-                        state.canvas.selection.as_ref(),
-                        state.width as f32,
-                        state.height as f32,
-                    );
+                    state.layout_toolbar();
                 } else if !state.ctrl_held {
                     // Tool switches
                     if state.config.matches_shortcut("selection", &current_shortcut) || key == 31 || key_name == "s" {
@@ -1403,37 +1405,55 @@ impl Dispatch<wl_output::WlOutput, ()> for GuiSession {
     }
 }
 
-impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for GuiSession {
+impl Dispatch<zxdg_output_v1::ZxdgOutputV1, usize> for GuiSession {
+    fn event(
+        state: &mut Self,
+        _: &zxdg_output_v1::ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        &i: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let rect = &mut state.output_rects[i];
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => (rect.0, rect.1) = (x, y),
+            zxdg_output_v1::Event::LogicalSize { width, height } => (rect.2, rect.3) = (width, height),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, usize> for GuiSession {
     fn event(
         state: &mut Self,
         _: &wp_fractional_scale_v1::WpFractionalScaleV1,
         event: wp_fractional_scale_v1::Event,
-        _: &(),
+        &i: &usize,
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
-            state.fractional_scale_120 = Some(scale);
-            if state.configured && state.sync_surface_geometry() {
+            state.views[i].fractional_scale_120 = Some(scale);
+            if state.views[i].configured && state.sync_surface_geometry(i) {
                 state.queue_render(qh);
             }
         }
     }
 }
 
-impl Dispatch<wl_callback::WlCallback, ()> for GuiSession {
+impl Dispatch<wl_callback::WlCallback, usize> for GuiSession {
     fn event(
         state: &mut Self,
         _: &wl_callback::WlCallback,
         event: wl_callback::Event,
-        _: &(),
+        &i: &usize,
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         if let wl_callback::Event::Done { .. } = event {
-            state.frame_callback_pending = false;
-            if state.needs_render {
-                state.render_frame(qh);
+            state.views[i].frame_callback_pending = false;
+            if state.views[i].needs_render {
+                state.render_frame(i, qh);
             }
         }
     }
@@ -1450,6 +1470,60 @@ wayland_client::delegate_noop!(GuiSession: ignore wayland_protocols::wp::cursor_
 wayland_client::delegate_noop!(GuiSession: ignore wp_viewporter::WpViewporter);
 wayland_client::delegate_noop!(GuiSession: ignore wp_viewport::WpViewport);
 wayland_client::delegate_noop!(GuiSession: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+wayland_client::delegate_noop!(GuiSession: ignore zxdg_output_manager_v1::ZxdgOutputManagerV1);
+
+/// Lays the toolbar out on the output that shows most of the selection, so that no button
+/// lands in a part of the layout that no monitor shows.
+pub fn place_toolbar(toolbar: &mut ToolbarManager, selection: Option<&SelectionRect>, outputs: &[SrcRect]) {
+    let visible = selection.filter(|s| !s.is_empty()).and_then(|s| {
+        outputs
+            .iter()
+            .filter_map(|o| {
+                let (ox, oy) = (o.x as f32, o.y as f32);
+                let (x0, y0) = (s.x.max(ox), s.y.max(oy));
+                let w = (s.x + s.w).min(ox + o.w as f32) - x0;
+                let h = (s.y + s.h).min(oy + o.h as f32) - y0;
+                (w > 0.0 && h > 0.0).then(|| (*o, SelectionRect::new(x0 - ox, y0 - oy, w, h)))
+            })
+            .max_by(|a, b| (a.1.w * a.1.h).total_cmp(&(b.1.w * b.1.h)))
+    });
+    match visible {
+        Some((o, local)) => {
+            toolbar.update_layout(Some(&local), o.w as f32, o.h as f32);
+            toolbar.translate(o.x as f32, o.y as f32);
+        }
+        None => toolbar.update_layout(None, 0.0, 0.0),
+    }
+}
+
+/// Splits a whole-layout grim capture into per-output slices. `rects` are logical
+/// `(x, y, width, height)`. Returns `None` if the frame is not such a capture.
+pub fn composite_layout(rects: &[(i32, i32, i32, i32)], frame_w: u32, frame_h: u32) -> Option<Vec<SrcRect>> {
+    if rects.len() < 2 || rects.iter().any(|r| r.2 <= 0 || r.3 <= 0) {
+        return None;
+    }
+    let min_x = rects.iter().map(|r| r.0).min()?;
+    let min_y = rects.iter().map(|r| r.1).min()?;
+    let width = rects.iter().map(|r| r.0 + r.2).max()? - min_x;
+    let height = rects.iter().map(|r| r.1 + r.3).max()? - min_y;
+
+    // grim renders the layout at the largest output scale
+    let scale = frame_w as f64 / width as f64;
+    if scale < 0.99 || (height as f64 * scale - frame_h as f64).abs() > 1.5 {
+        return None;
+    }
+
+    let px = |logical: i32| (logical as f64 * scale).round() as u32;
+    Some(
+        rects
+            .iter()
+            .map(|r| {
+                let (x, y) = (px(r.0 - min_x), px(r.1 - min_y));
+                SrcRect { x, y, w: px(r.2).min(frame_w - x), h: px(r.3).min(frame_h - y) }
+            })
+            .collect(),
+    )
+}
 
 pub fn compute_buffer_dimensions(
     logical_w: u32,
@@ -1505,6 +1579,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_composite_layout_mixed_scale() {
+        // 1.5x laptop panel plus two 1x monitors: grim renders all of it at 1.5x
+        let rects = [(0, 0, 1920, 1200), (1920, 0, 1920, 1200), (3840, 0, 1920, 1200)];
+        let slices = composite_layout(&rects, 8640, 1800).unwrap();
+        assert_eq!(slices[0], SrcRect { x: 0, y: 0, w: 2880, h: 1800 });
+        assert_eq!(slices[2], SrcRect { x: 5760, y: 0, w: 2880, h: 1800 });
+    }
+
+    #[test]
+    fn test_composite_layout_negative_origin_and_offset() {
+        let rects = [(0, 0, 1920, 1080), (-1280, 360, 1280, 720)];
+        let slices = composite_layout(&rects, 3200, 1080).unwrap();
+        assert_eq!(slices[0], SrcRect { x: 1280, y: 0, w: 1920, h: 1080 });
+        assert_eq!(slices[1], SrcRect { x: 0, y: 360, w: 1280, h: 720 });
+    }
+
+    #[test]
+    fn test_composite_layout_rejects_other_frames() {
+        let rects = [(0, 0, 1920, 1200), (1920, 0, 1920, 1200)];
+        // single output capture, and a window capture
+        assert_eq!(composite_layout(&rects, 1920, 1200), None);
+        assert_eq!(composite_layout(&rects, 800, 600), None);
+        assert_eq!(composite_layout(&rects[..1], 1920, 1200), None);
+    }
+
+    #[test]
     fn test_compute_buffer_dimensions_fractional_scale() {
         // Vertical 3440x1440 rotated 90 deg at 1.25x scale -> logical 1152x2752, physical 1440x3440
         assert_eq!(
@@ -1516,6 +1616,19 @@ mod tests {
             compute_buffer_dimensions(1280, 720, 1920, 1080, Some(180), 2, true),
             (1920, 1080)
         );
+    }
+
+    #[test]
+    fn test_toolbar_stays_on_the_output_with_the_selection() {
+        // A shorter monitor right of a taller one: nothing shows the area below it
+        let outputs = [SrcRect { x: 0, y: 0, w: 1920, h: 1200 }, SrcRect { x: 1920, y: 0, w: 1280, h: 800 }];
+        let mut toolbar = ToolbarManager::new(&[], 3.0);
+        let selection = SelectionRect::new(2700.0, 500.0, 480.0, 290.0);
+        place_toolbar(&mut toolbar, Some(&selection), &outputs);
+        for b in toolbar.all_buttons() {
+            assert!((1920.0..=3200.0).contains(&b.center_x), "x {}", b.center_x);
+            assert!((0.0..=800.0).contains(&b.center_y), "y {}", b.center_y);
+        }
     }
 
     #[test]

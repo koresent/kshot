@@ -108,12 +108,11 @@ pub fn copy_rgba_to_argb8888(src_rgba: &[u8], dst_ptr: *mut u8, num_pixels: usiz
 pub fn copy_rgba_rect_to_argb8888(
     src_rgba: &[u8],
     src_w: u32,
+    (src_x, src_y): (u32, u32),
     dst_ptr: *mut u8,
     dst_w: u32,
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
+    (dst_x, dst_y): (u32, u32),
+    (w, h): (u32, u32),
 ) {
     if w == 0 || h == 0 {
         return;
@@ -122,9 +121,8 @@ pub fn copy_rgba_rect_to_argb8888(
     let dst_stride = dst_w as usize * 4;
     let row_bytes = w as usize * 4;
     for row in 0..h as usize {
-        let sy = y as usize + row;
-        let src_off = sy * src_stride + x as usize * 4;
-        let dst_off = sy * dst_stride + x as usize * 4;
+        let src_off = (src_y as usize + row) * src_stride + src_x as usize * 4;
+        let dst_off = (dst_y as usize + row) * dst_stride + dst_x as usize * 4;
         if src_off + row_bytes > src_rgba.len() {
             break;
         }
@@ -158,12 +156,13 @@ mod tests {
 
     #[test]
     fn test_copy_rgba_rect_to_argb8888() {
+        // 4x4 source, pixel (3, 2) lands at (1, 0) of a 2x2 buffer showing the source from (2, 2)
         let mut src = vec![0u8; 4 * 4 * 4];
-        let off = (2 * 4 + 1) * 4;
+        let off = (2 * 4 + 3) * 4;
         src[off..off + 4].copy_from_slice(&[0x12, 0x34, 0x56, 0xff]);
-        let mut dst = vec![0u8; 4 * 4 * 4];
-        copy_rgba_rect_to_argb8888(&src, 4, dst.as_mut_ptr(), 4, 1, 2, 2, 1);
-        assert_eq!(&dst[off..off + 4], &[0x56, 0x34, 0x12, 0xff]);
+        let mut dst = vec![0u8; 2 * 2 * 4];
+        copy_rgba_rect_to_argb8888(&src, 4, (2, 2), dst.as_mut_ptr(), 2, (0, 0), (2, 2));
+        assert_eq!(&dst[4..8], &[0x56, 0x34, 0x12, 0xff]);
         assert_eq!(&dst[0..4], &[0, 0, 0, 0]);
     }
 }
